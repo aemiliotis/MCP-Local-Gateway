@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![M8ven Score](https://m8ven.ai/badge/mcp/aemiliotis-mcp-local-gateway-vnrtpy)](https://m8ven.ai/mcp/aemiliotis-mcp-local-gateway-vnrtpy?s=readme)
+[![M8ven Trust Index](https://m8ven.ai/badge/partner/github.com/aemiliotis/MCP-Local-Gateway.svg)](https://m8ven.ai/badge/partner/github.com/aemiliotis/MCP-Local-Gateway/link)
 
 A **self-hosted governance layer** for [MCP](https://modelcontextprotocol.io/) servers. It sits between your AI agent and any MCP server and adds:
 
