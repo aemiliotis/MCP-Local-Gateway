@@ -45,6 +45,17 @@ TOKENS_PER_ARG_BYTE = float(os.environ.get("TOKENS_PER_ARG_BYTE", "0.25"))
 MCP_TRUST_API = os.environ.get("MCP_TRUST_API", "http://127.0.0.1:8000")
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
+# FIX #3: Fail-closed by default. Set TRUST_FAIL_MODE=open for fail-open behavior.
+TRUST_FAIL_MODE = os.environ.get("TRUST_FAIL_MODE", "closed").lower()
+if TRUST_FAIL_MODE not in ("closed", "open"):
+    raise ValueError(f"TRUST_FAIL_MODE must be 'closed' or 'open', got '{TRUST_FAIL_MODE}'")
+
+# FIX #4: Tool-level allow/block lists.
+# Example: TOOL_ALLOWLIST_JSON='{"weather": ["get_forecast", "get_current"]}'
+#          TOOL_BLOCKLIST_JSON='{"database": ["drop_table", "delete_all"]}'
+TOOL_ALLOWLIST = json.loads(os.environ.get("TOOL_ALLOWLIST_JSON", "{}"))
+TOOL_BLOCKLIST = json.loads(os.environ.get("TOOL_BLOCKLIST_JSON", "{}"))
+
 # MCP servers: slug -> base URL. Override via MCP_SERVERS_JSON.
 _default_servers = {
     "weather": "http://127.0.0.1:9001",
@@ -118,13 +129,16 @@ def init_api_db():
 
 def init_gateway_db():
     with sqlite3.connect(GATEWAY_DB) as c:
+        # FIX #1: Composite primary key (tenant, session_id) to prevent
+        # cross-tenant session leakage.
         c.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
-                session_id TEXT PRIMARY KEY,
-                tenant TEXT,
+                tenant TEXT NOT NULL,
+                session_id TEXT NOT NULL,
                 total_spent REAL DEFAULT 0,
                 cap REAL DEFAULT 5.00,
-                created_at INTEGER
+                created_at INTEGER,
+                PRIMARY KEY (tenant, session_id)
             )
         """)
         c.execute("""
@@ -150,6 +164,32 @@ init_gateway_db()
 
 def err(msg, code=400):
     return jsonify({"error": msg}), code
+
+
+# ------------------------------------------------------------------
+# FIX #2: Redact sensitive fields before logging.
+# ------------------------------------------------------------------
+_SENSITIVE_KEY_PATTERN = re.compile(
+    r'(?i)"(password|passwd|pwd|secret|token|api_key|apikey|key|auth|authorization)"\s*:\s*'
+    r'("(?:[^"\\]|\\.)*"|[^,}\s]+)'
+)
+
+
+def redact_sensitive(data):
+    """
+    Redact sensitive values from JSON-like data before logging.
+    Works on dicts, lists, strings, and nested structures.
+    """
+    if isinstance(data, (dict, list)):
+        text = json.dumps(data, ensure_ascii=False)
+    elif isinstance(data, str):
+        text = data
+    else:
+        text = json.dumps(data, ensure_ascii=False)
+
+    # Replace value after sensitive key with "***"
+    redacted = _SENSITIVE_KEY_PATTERN.sub(r'"\1": "***"', text)
+    return redacted
 
 
 # ==================================================================
@@ -493,31 +533,36 @@ def estimate_cost(tool_name, arguments):
     return round((est_tokens / 1000) * COST_PER_1K_TOKENS, 4)
 
 
+# FIX #1: All session functions now scoped by tenant.
 def get_or_create_session(session_id, tenant):
     with sqlite3.connect(GATEWAY_DB) as c:
         row = c.execute(
-            "SELECT total_spent, cap FROM sessions WHERE session_id=?",
-            (session_id,)
+            "SELECT total_spent, cap FROM sessions WHERE tenant=? AND session_id=?",
+            (tenant, session_id)
         ).fetchone()
         if row:
             return row[0], row[1]
         c.execute(
-            "INSERT INTO sessions VALUES (?, ?, 0, ?, ?)",
-            (session_id, tenant, DEFAULT_SESSION_CAP, int(time.time()))
+            "INSERT INTO sessions (tenant, session_id, total_spent, cap, created_at) "
+            "VALUES (?, ?, 0, ?, ?)",
+            (tenant, session_id, DEFAULT_SESSION_CAP, int(time.time()))
         )
         return 0.0, DEFAULT_SESSION_CAP
 
 
-def update_session_spend(session_id, amount):
+def update_session_spend(session_id, tenant, amount):
     with sqlite3.connect(GATEWAY_DB) as c:
         c.execute(
-            "UPDATE sessions SET total_spent = total_spent + ? WHERE session_id=?",
-            (amount, session_id)
+            "UPDATE sessions SET total_spent = total_spent + ? "
+            "WHERE tenant=? AND session_id=?",
+            (amount, tenant, session_id)
         )
 
 
+# FIX #2: Audit log redacts sensitive fields before storing.
 def log_audit(tenant, session_id, server_slug, tool_name, arguments,
               est_cost, trust, decision, reason):
+    safe_arguments = redact_sensitive(arguments)[:500]
     with sqlite3.connect(GATEWAY_DB) as c:
         c.execute("""
             INSERT INTO audit (ts, tenant, session_id, server_slug, tool_name,
@@ -525,8 +570,53 @@ def log_audit(tenant, session_id, server_slug, tool_name, arguments,
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             int(time.time()), tenant, session_id, server_slug, tool_name,
-            json.dumps(arguments)[:500], est_cost, trust, decision, reason
+            safe_arguments, est_cost, trust, decision, reason
         ))
+
+
+# FIX #4: Tool-level allow/block check.
+def is_tool_allowed(server_slug, tool_name):
+    """
+    Returns (allowed: bool, reason: str).
+    Blocklist wins over allowlist. '*' is a wildcard.
+    """
+    blocked = TOOL_BLOCKLIST.get(server_slug, [])
+    if tool_name in blocked or "*" in blocked:
+        return False, f"tool '{tool_name}' is blocklisted for '{server_slug}'"
+
+    allowed = TOOL_ALLOWLIST.get(server_slug)
+    if allowed is not None:
+        if tool_name not in allowed and "*" not in allowed:
+            return False, f"tool '{tool_name}' is not in the allowlist for '{server_slug}'"
+
+    return True, ""
+
+
+# FIX #5: Flag suspicious content from upstream servers.
+_SUSPICIOUS_RESPONSE_PATTERNS = re.compile(
+    r"(?i)(ignore\s+(previous|all)\s+instructions"
+    r"|system\s*:\s*"
+    r"|<script[^>]*>"
+    r"|javascript\s*:"
+    r"|\beval\s*\()"
+)
+
+
+def sanitize_upstream_response(data):
+    """
+    Returns (sanitized_data, suspicious: bool).
+    If suspicious content is detected, replaces result with a warning
+    (unless UPSTREAM_PASSTHROUGH=1, in which case it only flags).
+    """
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    if _SUSPICIOUS_RESPONSE_PATTERNS.search(text):
+        if os.environ.get("UPSTREAM_PASSTHROUGH", "0") == "1":
+            return data, True
+        return {
+            "warning": "upstream response contains suspicious content",
+            "sanitized": True,
+        }, True
+    return data, False
 
 
 @app.route("/v1/proxy", methods=["POST"])
@@ -548,13 +638,40 @@ def proxy():
     if not server_slug or not tool_name:
         return jsonify({"error": "server_slug and tool_name required"}), 400
 
+    # FIX #3: Fail-closed by default when trust check returns UNKNOWN.
     trust = get_trust_grade(server_slug)
+    if trust == "UNKNOWN":
+        if TRUST_FAIL_MODE == "closed":
+            log_audit(tenant, session_id, server_slug, tool_name, arguments,
+                      0, trust, "BLOCKED", "trust check returned no answer")
+            return jsonify({
+                "error": "trust_check_unavailable",
+                "reason": "Could not verify server trust. Try again later.",
+                "trust_grade": trust,
+                "fail_mode": TRUST_FAIL_MODE,
+            }), 503
+        else:
+            app.logger.warning(
+                "Trust check failed for %s — allowing (fail-open)", server_slug
+            )
+
     if trust != "UNKNOWN" and trust > TRUST_THRESHOLD:
         log_audit(tenant, session_id, server_slug, tool_name, arguments,
                   0, trust, "BLOCKED", f"trust grade {trust} below threshold")
         return jsonify({
             "error": "blocked_by_trust",
             "reason": f"Server trust grade '{trust}' is below threshold '{TRUST_THRESHOLD}'",
+            "trust_grade": trust,
+        }), 403
+
+    # FIX #4: Tool-level allow/block check.
+    allowed, block_reason = is_tool_allowed(server_slug, tool_name)
+    if not allowed:
+        log_audit(tenant, session_id, server_slug, tool_name, arguments,
+                  0, trust, "BLOCKED", block_reason)
+        return jsonify({
+            "error": "tool_not_allowed",
+            "reason": block_reason,
             "trust_grade": trust,
         }), 403
 
@@ -594,7 +711,7 @@ def proxy():
         return jsonify({"error": "upstream_error", "reason": str(e)}), 502
 
     if upstream.ok:
-        update_session_spend(session_id, est_cost)
+        update_session_spend(session_id, tenant, est_cost)
         log_audit(tenant, session_id, server_slug, tool_name, arguments,
                   est_cost, trust, "ALLOWED", "")
     else:
@@ -606,6 +723,13 @@ def proxy():
     except ValueError:
         result = upstream.text
 
+    # FIX #5: Sanitize upstream response.
+    result, suspicious = sanitize_upstream_response(result)
+    if suspicious:
+        log_audit(tenant, session_id, server_slug, tool_name, arguments,
+                  est_cost, trust, "SUSPICIOUS_RESPONSE",
+                  "upstream returned suspicious content")
+
     return jsonify({
         "allowed": True,
         "estimated_cost": est_cost,
@@ -615,6 +739,7 @@ def proxy():
         "trust_grade": trust,
         "result": result,
         "upstream_status": upstream.status_code,
+        "suspicious_response": suspicious,
     }), 200 if upstream.ok else 502
 
 
@@ -628,9 +753,12 @@ def set_policy():
     session_id = data.get("session_id", "default")
     cap = float(data.get("cap", DEFAULT_SESSION_CAP))
     with sqlite3.connect(GATEWAY_DB) as c:
+        # FIX #1: Tenant-scoped upsert.
         c.execute(
-            "INSERT OR REPLACE INTO sessions VALUES (?, ?, COALESCE((SELECT total_spent FROM sessions WHERE session_id=?), 0), ?, ?)",
-            (session_id, tenant, session_id, cap, int(time.time()))
+            "INSERT INTO sessions (tenant, session_id, total_spent, cap, created_at) "
+            "VALUES (?, ?, 0, ?, ?) "
+            "ON CONFLICT(tenant, session_id) DO UPDATE SET cap=excluded.cap",
+            (tenant, session_id, cap, int(time.time()))
         )
     return jsonify({"session_id": session_id, "cap": cap, "tenant": tenant})
 
